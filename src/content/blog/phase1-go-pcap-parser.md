@@ -1,6 +1,6 @@
 ---
 title: "Phase 1 — From Raw PCAP to Structured JSON in Go"
-description: "How we built a source-agnostic packet parser using gopacket, manually decoded TLS ClientHellos byte-by-byte, reassembled HTTP streams with goroutines, and accidentally found a chargen amplification attack."
+description: "How I built a source-agnostic packet parser using gopacket, manually decoded TLS ClientHellos byte-by-byte, reassembled HTTP streams with goroutines, and accidentally found a chargen amplification attack."
 pubDate: 2026-03-27
 tags: ["go", "networking", "security", "gopacket"]
 ---
@@ -22,8 +22,18 @@ That's what Phase 1 of **wiremind** is about.
 
 ## What is wiremind?
 
-wiremind is a multi-agent network forensics pipeline. Drop in a `.pcap` file
-(or point it at a live interface, or pipe in `tcpdump` output) and get back:
+wiremind is a solo side project I've been building to stay sharp in the AI and
+security space. The AI tooling landscape is moving fast — LLMs that can reason
+over structured data, agent frameworks that can orchestrate complex workflows —
+and I wanted to build something that actually uses these tools on a hard problem,
+not just a toy demo.
+
+Network forensics felt like the right target. It's genuinely difficult,
+it produces data that's well-suited to LLM reasoning, and building it forces
+you to understand low-level networking deeply.
+
+The idea: drop in a `.pcap` file, point it at a live interface, or pipe in
+`tcpdump` output — and get back:
 
 - Structured JSON per protocol — flows, DNS, TLS, HTTP, ICMP
 - Correlated threat timeline with MITRE ATT&CK mappings
@@ -38,13 +48,14 @@ Phase 1 answers one question: *given a PCAP file, what happened at the packet le
 
 ## The Design Constraint That Drove Everything
 
-Early on we made one architectural decision that shaped the entire codebase:
+Early on I made one architectural decision that shaped the entire codebase:
 
 > **The parser must never know where packets come from.**
 
-We wanted to support `.pcap` files, live interfaces, `tcpdump` pipes, pcapng,
-and eventually S3 buckets and Kafka streams. The naive approach — branching on
-source type everywhere — creates a maintenance nightmare.
+For now I'm supporting three sources — `.pcap` files, live interfaces, and
+`tcpdump` pipes — but the design should never require touching the parser to add
+more. The naive approach of branching on source type everywhere creates a
+maintenance nightmare.
 
 The solution: a single interface.
 
@@ -68,7 +79,7 @@ program to the interface, not the implementation.
 
 ## Models First, Logic Second
 
-Before writing a single extractor, we defined the shapes of all the data the
+Before writing a single extractor, I defined the shapes of all the data the
 system would produce. Three files, zero logic:
 
 ```go
@@ -158,14 +169,13 @@ func canonicalID(srcIP, dstIP net.IP, srcPort, dstPort uint16, proto string) (
 }
 ```
 
-This function is used by every extractor in the system. DNS events, TLS events,
-HTTP events — they all call `flowIDFromPacket()` which calls `canonicalID()`.
-The result: a DNS query for a domain and the TLS handshake to the same server
-will share a FlowID, making correlation trivial for the agents.
+Every extractor calls `flowIDFromPacket()` which calls `canonicalID()`. A DNS
+query for a domain and the TLS handshake to the same server will share a FlowID,
+making correlation trivial for the agents downstream.
 
 ### Flow Health
 
-Beyond just tracking flows, we detect anomaly signals on each one:
+Beyond tracking flows, I detect anomaly signals on each one:
 
 | Signal | Detection |
 |---|---|
@@ -185,7 +195,7 @@ gopacket can detect that a packet contains TLS. What it *cannot* do is decode
 the ClientHello internals — the SNI hostname, cipher suite list, or supported
 versions extension.
 
-For that, we parse the raw TCP payload ourselves.
+For that, I parse the raw TCP payload directly.
 
 A TLS ClientHello has a specific binary layout:
 
@@ -201,7 +211,7 @@ A TLS ClientHello has a specific binary layout:
 ...    extensions
 ```
 
-We walk this structure byte by byte, pulling out the extensions we care about:
+I walk this structure byte by byte, pulling out the extensions I care about:
 
 ```go
 switch extType {
@@ -217,10 +227,10 @@ case 0x002b: // supported_versions
 
 One subtle detail: in TLS 1.3, the `legacy_version` field in the ClientHello is
 always `0x0303` (TLS 1.2) for backwards compatibility. The real version list is
-in the `supported_versions` extension (type `0x002b`). If you read the legacy
-field and stop there, you'll misidentify every TLS 1.3 connection.
+in the `supported_versions` extension (type `0x002b`). Read the legacy field
+and stop there, and you'll misidentify every TLS 1.3 connection.
 
-We also capture **GREASE values** (`0x?a?a`) in cipher suites. These are
+I also capture **GREASE values** (`0x?a?a`) in cipher suites. These are
 RFC 8701 anti-ossification probes sent by Chrome and Firefox — meaningless for
 negotiation but useful as a browser fingerprinting signal.
 
@@ -257,13 +267,11 @@ func (s *httpStream) readRequests(buf *bufio.Reader) {
     for {
         req, err := http.ReadRequest(buf)
         if err == io.EOF { return }
-        // drain body, send event
         io.Copy(io.Discard, req.Body)
         s.events <- models.HTTPEvent{
             Method: req.Method,
             URL:    req.URL.String(),
             Host:   req.Host,
-            // ...
         }
     }
 }
@@ -273,8 +281,8 @@ Direction is determined by destination port — packets heading to port 80, 8080
 etc. are request streams; the reverse is the response stream.
 
 After the packet loop ends, `ha.flush()` calls `assembler.FlushAll()`, waits
-for all goroutines to drain (via `sync.WaitGroup`), closes the event channel,
-and returns the collected slice. Clean, no races.
+for all goroutines to drain via `sync.WaitGroup`, closes the event channel, and
+returns the collected slice. Clean, no races.
 
 ---
 
@@ -301,8 +309,7 @@ the LangGraph agents in Phase 2 without any transformation layer.
 
 ## The Chargen Discovery
 
-We tested the pipeline against `chargen-tcp.pcap` — a packet capture we had
-lying around. The output:
+I tested the pipeline against a `.pcap` file I had lying around. The output:
 
 ```json
 // flows.json
@@ -330,11 +337,11 @@ use it for amplification DDoS: send a spoofed SYN to a chargen server and it
 floods the spoofed victim.
 
 The flow shows the attack attempt was rejected — RST state, 6 RST packets,
-marked blocked. But the data is there, and the FlowID links it cleanly to any
-downstream analysis.
+marked blocked. The pipeline surfaced this without any chargen-specific rules —
+just a flow tracker, a health detector, and structured output.
 
-The agents in Phase 2 will map this directly to **MITRE ATT&CK T1498**
-(Network Denial of Service) without needing any explicit chargen rule.
+That's the whole point of the agent layer in Phase 2. Give it structured data
+and let it reason.
 
 ---
 
@@ -344,28 +351,29 @@ The agents in Phase 2 will map this directly to **MITRE ATT&CK T1498**
 |---|---|
 | Lines of Go | ~1,400 |
 | Packages | 5 (`input`, `parser`, `output`, `models`, `config`) |
-| Input sources supported | 4 (file, pcapng, live, pipe) |
+| Input sources | 3 for now (file, live, pipe — pcapng shares the file path) |
 | Protocol extractors | 6 (flow, health, DNS, TLS, HTTP, ICMP) |
 | Output files per run | 8 JSON files |
-| Test coverage | 19 passing, 10 pending fixture |
-| Time from first commit to working binary | one weekend |
+| Tests | 19 passing, 10 pending fixture |
+| Time to working binary | one weekend |
 
 ---
 
 ## What's Next: Phase 2
 
-Phase 2 adds the enrichment layer:
+Phase 2 adds the enrichment layer — the part that turns structured data into
+threat context:
 
 - **GeoIP** — every IP gets city, country, and ASN via MaxMind GeoLite2
-- **IOC matching** — flows are checked against threat intelligence blocklists
+- **IOC matching** — flows checked against threat intelligence blocklists
 - **Entropy scoring** — high-entropy payloads flag potential encrypted C2
 - **Beacon detection** — low-jitter inter-arrival timing flags C2 heartbeats
 - **Threat intel** — async VirusTotal + AbuseIPDB queries with rate limiting
-- **HTTP API server** — Go exposes all enriched data as tool endpoints
+- **HTTP API server** — Go exposes all enriched data as tool endpoints for LangGraph
 - **LangGraph agents** — DNS agent, TLS agent, lateral movement agent, correlator
 
-The goal: point the pipeline at a PCAP and get a human-readable threat report
-with MITRE ATT&CK mappings, automatically.
+The goal: run the pipeline against any PCAP and get a human-readable threat
+report with MITRE ATT&CK mappings, automatically.
 
 The chargen flow would come out as:
 
@@ -375,7 +383,7 @@ The chargen flow would come out as:
 > retransmissions, indicating the attack was blocked. Technique: T1498.002 —
 > Reflection Amplification."*
 
-That's the finish line.
+That's the finish line. Building it one weekend at a time.
 
 ---
 
